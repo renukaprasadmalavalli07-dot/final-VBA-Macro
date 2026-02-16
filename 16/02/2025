@@ -1,0 +1,197 @@
+Option Explicit
+
+Public Sub ExtractCycleData_Robust()
+    Dim csvPath As String
+    Dim rawWs As Worksheet, ws As Worksheet
+    Dim lastRow As Long
+    Dim segmentCol As Long, timeCol As Long, potentialCol As Long
+    Dim cycleNum As Long, i As Long
+    Dim chargeSegment As Long, dischargeSegment As Long
+    Dim chargeRow As Long, dischargeRow As Long
+    Dim appCalc As XlCalculation
+    Dim sheetName As String
+    Dim maxSeg As Long, maxCycle As Long
+    
+    On Error GoTo CleanFail
+    
+    With Application.FileDialog(msoFileDialogFilePicker)
+        .Title = "Select CSV File"
+        .Filters.Clear
+        .Filters.Add "CSV Files", "*.csv"
+        .AllowMultiSelect = False
+        If .Show = -1 Then
+            csvPath = .SelectedItems(1)
+        Else
+            MsgBox "No file selected. Exiting macro.", vbExclamation
+            Exit Sub
+        End If
+    End With
+    
+    Application.ScreenUpdating = False
+    appCalc = Application.Calculation
+    Application.Calculation = xlCalculationManual
+    Application.EnableEvents = False
+    Application.DisplayAlerts = False
+    
+    ' Create/clear temp sheet
+    On Error Resume Next
+    Set rawWs = ThisWorkbook.Worksheets("__RawCSV")
+    On Error GoTo 0
+    If rawWs Is Nothing Then
+        Set rawWs = ThisWorkbook.Worksheets.Add(Before:=ThisWorkbook.Worksheets(1))
+        rawWs.Name = "__RawCSV"
+    Else
+        rawWs.Cells.Clear
+    End If
+    
+    ' Load CSV via QueryTable (handles quoted delimiters)
+    With rawWs.QueryTables.Add(Connection:="TEXT;" & csvPath, Destination:=rawWs.Range("A1"))
+        .TextFileParseType = xlDelimited
+        .TextFileCommaDelimiter = True
+        .TextFileOtherDelimiter = False
+        .TextFileConsecutiveDelimiter = False
+        .TextFileTabDelimiter = False
+        .TextFileSemicolonDelimiter = False
+        .TextFileSpaceDelimiter = False
+        .TextFileTextQualifier = xlTextQualifierDoubleQuote
+        .TextFileTrailingMinusNumbers = True
+        .PreserveFormatting = True
+        .Refresh BackgroundQuery:=False
+        .Delete
+    End With
+    
+    lastRow = rawWs.Cells(rawWs.Rows.Count, 1).End(xlUp).Row
+    If lastRow < 2 Then
+        MsgBox "CSV appears empty or lacks data rows.", vbExclamation
+        GoTo CleanExit
+    End If
+    
+    ' Map headers by priorities
+    segmentCol = FindHeaderInRow(rawWs, Array("segment", "segment number"), True)
+    timeCol = FindHeaderInRow(rawWs, Array("elapsed time", "time(s)", "time", "elapsed"), True)
+    potentialCol = FindHeaderInRow(rawWs, Array("potential", "voltage", "ewe", "v"), True)
+    
+    If segmentCol = 0 Or timeCol = 0 Or potentialCol = 0 Then
+        MsgBox "Could not find required columns (segment, time, potential).", vbCritical
+        GoTo CleanExit
+    End If
+    
+    ' Determine max segment in data
+    Dim segVal As Variant
+    maxSeg = 0
+    For i = 2 To lastRow
+        segVal = rawWs.Cells(i, segmentCol).Value
+        If IsNumeric(segVal) Then
+            If CLng(segVal) > maxSeg Then maxSeg = CLng(segVal)
+        End If
+    Next i
+    If maxSeg <= 0 Then
+        MsgBox "No valid segment numbers found.", vbExclamation
+        GoTo CleanExit
+    End If
+    
+    ' Compute maximum cycle
+    maxCycle = 1 + (maxSeg \ 3)   ' Works for both charge (=0 mod 3) and discharge (=2 mod 3)
+    
+    ' Create per-cycle sheets from Cycle 2 up to maxCycle
+    For cycleNum = 2 To maxCycle
+        Dim anyWritten As Boolean
+        anyWritten = False
+        
+        sheetName = "Cycle_" & cycleNum
+        Set ws = Nothing
+        On Error Resume Next
+        Set ws = ThisWorkbook.Worksheets(sheetName)
+        On Error GoTo 0
+        
+        If ws Is Nothing Then
+            Set ws = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+            ws.Name = sheetName
+        Else
+            ws.Cells.Clear
+        End If
+        
+        ws.Range("A1").Value = "Elapsed Time (Charging)"
+        ws.Range("B1").Value = "Potential (Charging)"
+        ws.Range("G1").Value = "Elapsed Time (Discharging)"
+        ws.Range("H1").Value = "Potential (Discharging)"
+        With ws.Range("A1:B1,G1:H1")
+            .Font.Bold = True
+            .Interior.Color = RGB(220, 230, 241)
+        End With
+        
+        chargeSegment = (cycleNum - 1) * 3
+        dischargeSegment = chargeSegment + 2
+        chargeRow = 2
+        dischargeRow = 2
+        
+        For i = 2 To lastRow
+            segVal = rawWs.Cells(i, segmentCol).Value
+            If IsNumeric(segVal) Then
+                If CLng(segVal) = chargeSegment Then
+                    ws.Cells(chargeRow, "A").Value = rawWs.Cells(i, timeCol).Value
+                    ws.Cells(chargeRow, "B").Value = rawWs.Cells(i, potentialCol).Value
+                    chargeRow = chargeRow + 1
+                    anyWritten = True
+                ElseIf CLng(segVal) = dischargeSegment Then
+                    ws.Cells(dischargeRow, "G").Value = rawWs.Cells(i, timeCol).Value
+                    ws.Cells(dischargeRow, "H").Value = rawWs.Cells(i, potentialCol).Value
+                    dischargeRow = dischargeRow + 1
+                    anyWritten = True
+                End If
+            End If
+        Next i
+        
+        If Not anyWritten Then
+            Application.DisplayAlerts = False
+            ws.Delete
+            Application.DisplayAlerts = True
+        Else
+            ws.Columns("A:B").AutoFit
+            ws.Columns("G:H").AutoFit
+        End If
+    Next cycleNum
+    
+    MsgBox "Data extraction complete! Created sheets up to Cycle " & maxCycle & ".", vbInformation
+
+CleanExit:
+    Application.DisplayAlerts = True
+    Application.EnableEvents = True
+    Application.Calculation = appCalc
+    Application.ScreenUpdating = True
+    Exit Sub
+
+CleanFail:
+    MsgBox "An error occurred: " & Err.Description, vbExclamation
+    Resume CleanExit
+End Sub
+
+' Finds header column by name with priority list. Returns column index or 0 if not found.
+Private Function FindHeaderInRow(ByVal ws As Worksheet, ByVal keys As Variant, ByVal exactFirst As Boolean) As Long
+    Dim lastCol As Long, c As Range, key As Variant, h As String
+    lastCol = ws.Cells(1, ws.Columns.Count).End(xlToLeft).Column
+    
+    FindHeaderInRow = 0
+    
+    If exactFirst Then
+        For Each key In keys
+            For Each c In ws.Range(ws.Cells(1, 1), ws.Cells(1, lastCol))
+                h = LCase$(Trim$(CStr(c.Value)))
+                If h = LCase$(CStr(key)) Then
+                    FindHeaderInRow = c.Column
+                    Exit Function
+                End If
+            Next c
+        Next key
+    End If
+    
+    For Each key In keys
+        For Each c In ws.Range(ws.Cells(1, 1), ws.Cells(1, lastCol))
+            h = LCase$(Trim$(CStr(c.Value)))
+            If InStr(1, h, LCase$(CStr(key)), vbTextCompare) > 0 Then
+                FindHeaderInRow = c.Column
+                Exit Function
+            End If
+        Next c
+    Next key
+End Function
